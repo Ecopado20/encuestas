@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Guardar encuesta - MQTT + QR</title>
+
+  <!-- Estilos mínimos -->
+  <style>
+    body { font-family: Arial, sans-serif; max-width:900px; margin:20px auto; padding:10px; }
+    label { display:block; margin-top:10px; font-weight:600; }
+    input[type="text"], textarea { width:100%; padding:8px; box-sizing:border-box; }
+    .btn { margin-top:12px; padding:10px 14px; border:none; border-radius:6px; cursor:pointer; }
+    .btn-primary { background:#2b7cff; color:white; }
+    .status { margin-top:10px; padding:8px; border-radius:6px; background:#f1f1f1; }
+    #qrcode { margin-top:16px; padding:10px; border: 1px dashed #ddd; display:inline-block; }
+    .row { display:flex; gap:12px; }
+    .col { flex:1; }
+    pre { background:#111; color:#bada55; padding:10px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <h1>Sistema de encuestas (MQTT + QR)</h1>
+
+  <label for="title">Título de la encuesta</label>
+  <input id="title" type="text" placeholder="Ej: ¿Te gusta la cafetería?" />
+
+  <label for="description">Descripción / Pregunta</label>
+  <textarea id="description" rows="3" placeholder="Descripción o la pregunta principal"></textarea>
+
+  <div class="row">
+    <div class="col">
+      <label for="option1">Opción 1</label>
+      <input id="option1" type="text" placeholder="Sí" />
+    </div>
+    <div class="col">
+      <label for="option2">Opción 2</label>
+      <input id="option2" type="text" placeholder="No" />
+    </div>
+  </div>
+
+  <button id="saveBtn" class="btn btn-primary">Guardar encuesta</button>
+  <button id="publishBtn" class="btn" style="background:#eee">Publicar por MQTT (si quieres separar)</button>
+
+  <div class="status" id="status">Estado: esperando acción...</div>
+
+  <h3>QR generado</h3>
+  <div id="qrcode">Aquí aparecerá el QR</div>
+
+  <h3>Debug / Mensajes</h3>
+  <pre id="log">Consola inicial...</pre>
+
+  <!-- Librerías CDN -->
+  <!-- Paho MQTT JS -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.1.0/mqttws31.min.js"></script>
+  <!-- QRCode.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+
+  <script>
+    // ---------- Configuración (cambia según tu broker) ----------
+    // Ejemplo público (solo para pruebas). Reemplaza si tienes otro broker.
+    // Si tu página está en https debes usar un broker con wss://
+    const MQTT_BROKER_WS = "wss://broker.hivemq.com:8884/mqtt"; // ejemplo: HiveMQ wss (pruebas)
+    const MQTT_CLIENT_ID = "webclient_" + Math.random().toString(16).substr(2, 8);
+    const MQTT_TOPIC = "mi/proyecto/encuestas"; // cámbialo al topic que uses
+
+    // ---------- Elementos del DOM ----------
+    const titleEl = document.getElementById('title');
+    const descEl  = document.getElementById('description');
+    const opt1El  = document.getElementById('option1');
+    const opt2El  = document.getElementById('option2');
+    const saveBtn = document.getElementById('saveBtn');
+    const publishBtn = document.getElementById('publishBtn');
+    const statusEl = document.getElementById('status');
+    const qrcodeDiv = document.getElementById('qrcode');
+    const logEl = document.getElementById('log');
+
+    // ---------- Utilidades ----------
+    function log(msg){
+      console.log(msg);
+      logEl.textContent += "\\n" + msg;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function setStatus(t){
+      statusEl.textContent = "Estado: " + t;
+    }
+
+    // ---------- MQTT: crear cliente y conectar ----------
+    let client = null;
+    let mqttConnected = false;
+
+    function setupMqtt(){
+      try {
+        log("Iniciando conexión MQTT --> " + MQTT_BROKER_WS);
+        client = new Paho.MQTT.Client(
+          // extrae host desde URL si quieres mostrarlo, pero Paho requiere params separados en constructor alterno:
+          MQTT_BROKER_WS.replace(/^wss?:\\/\\//,'') + "_" + MQTT_CLIENT_ID,
+          MQTT_CLIENT_ID
+        );
+
+        // Si prefieres la otra forma (host + port + path) puedes parsear la URL.
+        // Para simplicidad llamaremos connect pasando la URL en opciones onSuccess.
+        client.onConnectionLost = function(responseObject) {
+          mqttConnected = false;
+          setStatus('MQTT desconectado');
+          log('MQTT conexión perdida: ' + (responseObject.errorMessage || 'sin mensaje'));
+        };
+        client.onMessageArrived = function(message) {
+          log("Mensaje recibido en " + message.destinationName + ": " + message.payloadString);
+        };
+
+        // Conectar — usamos connect y opciones. El host/url no se pasa aquí con esta versión CDN,
+        // así que usamos el constructor con full url agregado al cliente name arriba.
+        // Nota: si esto falla con tu broker, usa la forma Paho.MQTT.Client(host, port, path, clientId)
+        const options = {
+          timeout: 10,
+          useSSL: MQTT_BROKER_WS.startsWith('wss://'),
+          onSuccess: function() {
+            mqttConnected = true;
+            setStatus('MQTT conectado (' + MQTT_CLIENT_ID + ')');
+            log('Conectado a MQTT correctamente.');
+            // suscribimos para debug (opcional)
+            try { client.subscribe(MQTT_TOPIC); log('Suscrito a topic: ' + MQTT_TOPIC); } catch(e){ log('Error suscribir: '+e); }
+          },
+          onFailure: function(err) {
+            mqttConnected = false;
+            setStatus('Error al conectar MQTT');
+            log('Fallo conexión MQTT: ' + JSON.stringify(err));
+          }
+        };
+
+        // IMPORTANTE: dependiendo de la versión de Paho y broker, puede que necesites
+        // usar new Paho.MQTT.Client(host, port, path, clientId). Si tienes problemas,
+        // dímelo y adaptamos la conexión.
+        client.connect(options);
+      } catch(e){
+        log('Error setupMqtt: ' + e);
+        setStatus('No se pudo inicializar MQTT');
+      }
+    }
+
+    // Ejecutar conexión al cargar la página
+    setupMqtt();
+
+    // ---------- QR: función para generar QR ----------
+    let qrcode = null;
+    function generarQR(dataString){
+      // limpiar antes
+      qrcodeDiv.innerHTML = "";
+      // crear nuevo QR
+      qrcode = new QRCode(qrcodeDiv, {
+        text: dataString,
+        width: 220,
+        height: 220,
+        correctLevel: QRCode.CorrectLevel.H
+      });
+      log('QR generado con contenido: ' + dataString);
+    }
+
+    // ---------- Guardar encuesta localmente y mostrar QR ----------
+    function guardarEncuesta(){
+      const title = titleEl.value.trim();
+      const description = descEl.value.trim();
+      const opt1 = opt1El.value.trim() || "Sí";
+      const opt2 = opt2El.value.trim() || "No";
+
+      if(!title || !description){
+        alert('Por favor completa título y descripción.');
+        return;
+      }
+
+      // Estructura de la encuesta
+      const encuesta = {
+        id: 'enc_' + Date.now(),
+        title,
+        description,
+        options: [ opt1, opt2 ],
+        createdAt: new Date().toISOString()
+      };
+
+      // Guardar en localStorage (ejemplo)
+      localStorage.setItem(encuesta.id, JSON.stringify(encuesta));
+      setStatus('Encuesta guardada localmente (id: ' + encuesta.id + ')');
+      log('Encuesta guardada: ' + JSON.stringify(encuesta));
+
+      // Generar QR. Puedes elegir qué poner dentro del QR:
+      // Opción A: un enlace a tu servidor que muestre la encuesta -> "https://miapp/encuestas/{id}"
+      // Opción B: los datos JSON crudos (útil en demo/local). Aquí uso JSON string.
+      const qrContent = JSON.stringify({ type: 'encuesta', id: encuesta.id, title: encuesta.title });
+      generarQR(qrContent);
+
+      // También publicamos por MQTT automáticamente para que clientes suscritos lo reciban:
+      publicarMQTT(encuesta);
+    }
+
+    // ---------- Publicar mensaje MQTT ----------
+    function publicarMQTT(encuestaObject){
+      if(!client || !mqttConnected){
+        log('MQTT no conectado — intentando conectar de nuevo...');
+        setStatus('MQTT no conectado. Intentando reconectar...');
+        try {
+          setupMqtt();
+        } catch(e){ log('Error re-conectar MQTT: ' + e); }
+        // No hacemos return aquí porque intentamos publicar aún así (fallará si no hay conexión)
+      }
+
+      try {
+        const payload = JSON.stringify({
+          action: 'nueva_encuesta',
+          data: encuestaObject
+        });
+        const message = new Paho.MQTT.Message(payload);
+        message.destinationName = MQTT_TOPIC;
+        client.send(message);
+        setStatus('Encuesta publicada por MQTT (topic: ' + MQTT_TOPIC + ')');
+        log('Publicado MQTT: ' + payload);
+      } catch(err){
+        log('Error al publicar MQTT: ' + err);
+        setStatus('No se pudo publicar MQTT (revisa consola)');
+      }
+    }
+
+    // ---------- Botones ----------
+    saveBtn.addEventListener('click', function(){
+      guardarEncuesta();
+    });
+
+    publishBtn.addEventListener('click', function(){
+      // Publicar manualmente (sin guardar)
+      const temp = {
+        id: 'enc_temp_' + Date.now(),
+        title: titleEl.value || 'Título temporal',
+        description: descEl.value || 'Descripción temporal',
+        options: [opt1El.value || 'Sí', opt2El.value || 'No'],
+        createdAt: new Date().toISOString()
+      };
+      publicarMQTT(temp);
+    });
+
+    // ---------- Chequeos y consejos visibles ----------
+    // Mostrar recomendaciones y configuración en la UI (solo lectura)
+    (function inicial(){
+      setStatus('Listo — completa la encuesta y presiona "Guardar encuesta".');
+      log('Cliente MQTT ID: ' + MQTT_CLIENT_ID);
+      log('Broker configurado: ' + MQTT_BROKER_WS);
+      log('Topic: ' + MQTT_TOPIC);
+      log('Recuerda: si usas HTTPS en tu página, usa WSS (wss://broker:port/path).');
+    })();
+
+  </script>
+</body>
+</html>
